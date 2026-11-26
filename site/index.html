@@ -254,6 +254,8 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline-color:var(
 .ex-edit textarea{width:100%;min-height:70px;border:1px solid var(--line-hi);border-radius:var(--r);background:var(--well);color:var(--ink);font:inherit;font-size:15px;padding:8px 10px;resize:vertical}
 .langsw{align-self:flex-end}
 .langsw .chips button{min-height:36px;font-size:14px;padding:0 12px}
+.timer{font-family:var(--display);font-weight:800;font-size:34px;line-height:1;color:var(--accent);font-variant-numeric:tabular-nums}
+.sess-btns{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 /* leave dialog */
 .modal{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.7);display:flex;align-items:flex-end;justify-content:center}
 .sheet{width:100%;max-width:640px;background:var(--surface);border-top:3px solid var(--accent);padding:20px max(16px,env(safe-area-inset-right,0px)) calc(20px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));display:flex;flex-direction:column;gap:10px}
@@ -373,7 +375,17 @@ const saveDraft = () => { try { state.active ? localStorage.setItem(draftKey(), 
 /* ---------- account + sync: Supabase with an offline outbox ---------- */
 const sb = window.supabase ? window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, flowType: "implicit" } }) : null;
 const sortS = a => a.slice().sort((x, y) => (y.date > x.date ? 1 : -1));
-const rowToSess = r => ({ id: r.id, date: r.date, programId: r.program_id, programName: r.program_name, entries: r.entries || [] });
+// duration is stored on the first entry (passSec/passAuto), so the table needs no extra column
+const rowToSess = r => {
+  const s = { id: r.id, date: r.date, programId: r.program_id, programName: r.program_name, entries: (r.entries || []).map(e => Object.assign({}, e)) };
+  for (const e of s.entries) { if (e.passSec != null) { s.durationSec = e.passSec; s.auto = !!e.passAuto; } delete e.passSec; delete e.passAuto; }
+  return s;
+};
+const sessToRow = s => {
+  const entries = s.entries.map(e => Object.assign({}, e));
+  if (s.durationSec != null && entries.length) Object.assign(entries[0], { passSec: s.durationSec, passAuto: !!s.auto });
+  return { id: s.id, date: s.date, program_id: s.programId || null, program_name: s.programName || null, entries };
+};
 const isNetErr = e => !e || !e.code || /^PGRST3/.test(e.code) || /fetch|network|load failed|timed? ?out/i.test(e.message || "");
 const Store = {
   uid: null, flushing: false, synced: false,
@@ -440,7 +452,12 @@ const Store = {
   },
   addSession(s) {
     state.sessions = sortS(state.sessions.concat([s]));
-    this.push([{ t: "su", row: { id: s.id, date: s.date, program_id: s.programId || null, program_name: s.programName || null, entries: s.entries } }]);
+    this.push([{ t: "su", row: sessToRow(s) }]);
+    return Promise.resolve();
+  },
+  updateSession(s) {
+    state.sessions = sortS(state.sessions.map(x => (x.id === s.id ? s : x)));
+    this.push([{ t: "su", row: sessToRow(s) }]);
     return Promise.resolve();
   },
   deleteSession(id) {
@@ -508,6 +525,7 @@ const Auth = {
   },
   async enter(user, offline) {
     state.user = { id: user.id, email: user.email };
+    state.editSess = null;
     try { localStorage.setItem("gymloggen-lastuser", JSON.stringify(state.user)); } catch (_) {}
     try { const d = localStorage.getItem(draftKey()); state.active = d ? JSON.parse(d) : null; } catch (_) { state.active = null; }
     state.screen = "loading"; render(true);
@@ -531,6 +549,7 @@ const Auth = {
     } catch (_) {}
     state.screen = state.legacy ? "import" : onboarded ? "app" : "onboard";
     render(true);
+    checkExpired();
   },
   async markOnboarded() {
     Store.set("onboarded", true);
@@ -540,7 +559,7 @@ const Auth = {
     if (Store.outbox().length) { toast(T("Vänta tills allt är synkat innan du loggar ut.", "Wait until everything has synced before logging out.")); Store.flush(); return; }
     try { await sb.auth.signOut(); } catch (_) {}
     try { localStorage.removeItem("gymloggen-lastuser"); } catch (_) {}
-    Object.assign(state, { user: null, programs: [], sessions: [], active: null, editing: null, menu: false, screen: "auth", authMode: "in", authMsg: null, view: "trana" });
+    Object.assign(state, { user: null, programs: [], sessions: [], active: null, editing: null, editSess: null, menu: false, screen: "auth", authMode: "in", authMsg: null, view: "trana" });
     Store.uid = null; render(true);
   }
 };
@@ -671,6 +690,111 @@ function lastFor(exId, name) {
   return null;
 }
 
+/* ---------- workout timer + finishing ---------- */
+const MAX_SEC = 3 * 60 * 60; // a workout ends by itself after 3 hours
+const elapsedSec = a => Math.max(0, Math.floor((Date.now() - new Date(a.startedAt).getTime()) / 1000));
+const clock = sec => { const p = n => String(n).padStart(2, "0"); return Math.floor(sec / 3600) + ":" + p(Math.floor(sec / 60) % 60) + ":" + p(sec % 60); };
+const durText = sec => { const m = Math.round(sec / 60), h = Math.floor(m / 60); return h ? h + " h" + (m % 60 ? " " + (m % 60) + " min" : "") : m + " min"; };
+function entriesFrom(a) {
+  const entries = [];
+  for (const e of a.entries) {
+    if (e.locked) { entries.push({ exId: e.exId, name: e.name, type: e.type, icon: e.icon, locked: true, value: e.value, reps: e.reps, sets: e.sets }); continue; }
+    const value = num(e.value), reps = num(e.reps), sets = num(e.sets);
+    const filled = e.type === "bw" ? reps != null : value != null;
+    if (!filled) continue;
+    entries.push({ exId: e.exId, name: e.name, type: e.type, icon: e.icon, locked: false, value: e.type === "bw" ? null : e.type === "kg" ? fromU(value) : value, reps: e.type === "time" ? 1 : (reps || 1), sets: sets || 1 });
+  }
+  return entries;
+}
+// the workout is dated when it was started, so one that passes midnight stays on the first day
+function saveWorkout(a, entries, auto) {
+  Store.addSession({ id: uid(), date: a.startedAt, programId: a.programId, programName: a.programName, entries, durationSec: Math.min(elapsedSec(a), MAX_SEC), auto });
+}
+function checkExpired() {
+  const a = state.active;
+  if (!a || !state.user || !state.loaded || (state.screen !== "app" && state.screen !== "coach")) return false;
+  if (elapsedSec(a) < MAX_SEC) return false;
+  const entries = entriesFrom(a);
+  // don't save a workout where nothing was filled in (unless it only has locked exercises)
+  const keep = entries.some(e => !e.locked) || (entries.length > 0 && a.entries.every(e => e.locked));
+  if (keep) saveWorkout(a, entries, true);
+  state.active = null; saveDraft();
+  if (state.confirm === "cancel" || state.confirm === "dropDraft") state.confirm = null;
+  if (state.modal && state.modal.kind === "pass") state.modal = null;
+  render(true);
+  toast(keep ? T("Passet avslutades efter 3 h och sparades", "The workout ended after 3 h and was saved") : T("Passet avslutades efter 3 h. Inget var ifyllt.", "The workout ended after 3 h. Nothing was filled in."));
+  return true;
+}
+function tick() {
+  if (checkExpired() || !state.active) return;
+  const el = $("#timer"); if (el) el.textContent = clock(elapsedSec(state.active));
+}
+setInterval(tick, 1000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") tick(); });
+
+/* ---------- editing a saved workout ---------- */
+const editVals = e => ({
+  value: e.value == null || e.type === "bw" ? "" : e.type === "kg" ? fmtW(e.value) : fmtNum(e.value),
+  reps: e.reps == null ? "" : String(e.reps), sets: e.sets == null ? "" : String(e.sets)
+});
+const editRow = e => { const v = editVals(e); return { src: clone(e), orig: v, v: Object.assign({}, v) }; };
+function openSession(id) {
+  const s = state.sessions.find(x => x.id === id); if (!s) return;
+  state.editSess = { id, unit: UNIT, rows: (s.entries || []).map(editRow) };
+  state.editSess.snap = JSON.stringify(state.editSess.rows);
+  state.confirm = null;
+}
+const sessDirty = () => !!state.editSess && JSON.stringify(state.editSess.rows) !== state.editSess.snap;
+function saveSession() {
+  const E = state.editSess, s = state.sessions.find(x => x.id === E.id);
+  if (!s) { state.editSess = null; return true; }
+  const entries = [];
+  for (const r of E.rows) {
+    const e = Object.assign({}, r.src);
+    if (r.v.value !== r.orig.value) { const n = num(r.v.value); e.value = n == null ? null : e.type === "kg" ? fromU(n) : n; }
+    if (r.v.reps !== r.orig.reps) e.reps = num(r.v.reps) || (e.type === "bw" ? null : 1);
+    if (r.v.sets !== r.orig.sets) e.sets = num(r.v.sets) || 1;
+    if (!e.locked && (e.type === "bw" ? e.reps == null : e.value == null)) { toast(T(`Fyll i ${e.name} eller ta bort den.`, `Fill in ${e.name} or remove it.`)); return false; }
+    if (e.type === "time") e.reps = 1;
+    entries.push(e);
+  }
+  if (!entries.length) { toast(T("Passet måste ha minst en övning.", "The workout needs at least one exercise.")); return false; }
+  Store.updateSession(Object.assign({}, s, { entries }));
+  state.editSess = null; toast(T("Passet uppdaterat", "Workout updated")); return true;
+}
+// exercises in the program that aren't part of this workout yet
+function missingExercises() {
+  const E = state.editSess, s = state.sessions.find(x => x.id === E.id);
+  const p = s && state.programs.find(q => q.id === s.programId);
+  if (!p) return [];
+  const have = new Set(E.rows.map(r => r.src.exId));
+  return p.exercises.filter(x => !have.has(x.id));
+}
+function vSessionEditor() {
+  const E = state.editSess, s = state.sessions.find(x => x.id === E.id);
+  if (!s) { state.editSess = null; return vHistory(); }
+  const rows = E.rows.map((r, i) => {
+    const e = r.src;
+    const f = (key, label, mode) => `<div class="field box"><label for="s-${i}-${key}">${label}</label><input id="s-${i}-${key}" inputmode="${mode}" data-s="${i}" data-f="${key}" value="${esc(r.v[key])}"></div>`;
+    const fs = [];
+    if (e.type === "kg") fs.push(f("value", UNIT === "lb" ? "Lbs" : T("Kilo", "Kg"), "decimal"));
+    if (e.type === "time") fs.push(f("value", "Min", "decimal"));
+    if (e.type !== "time") fs.push(f("reps", "Reps", "numeric"));
+    fs.push(f("sets", T("Set", "Sets"), "numeric"));
+    return `<div class="ex-edit"><div class="ex-head"><div class="fig">${ICONS[e.icon] || ICONS.gen}</div><div style="flex:1;min-width:0"><b>${esc(e.name)}</b></div>
+      <button class="iconbtn" data-act="sessDelEx" data-i="${i}" aria-label="${T("Ta bort övning", "Remove exercise")}: ${esc(e.name)}">${S('<path d="M6 6l12 12M18 6L6 18"/>')}</button></div>
+      <div class="inputs" style="margin:0">${fs.join("")}</div></div>`;
+  }).join("");
+  const add = missingExercises();
+  return `<section class="section">
+    <h2>${T("Redigera pass", "Edit workout")}</h2>
+    <div><div class="prog-name">${esc(s.programName)}</div><div class="muted small">${dLong(s.date)}</div></div>
+    <div class="rows">${rows || `<div class="empty"><p class="muted">${T("Inga övningar kvar.", "No exercises left.")}</p></div>`}</div>
+    ${add.length ? `<div class="field"><span class="flabel">${T("Lägg till övning", "Add exercise")}</span><div class="chips">${add.map(x => `<button type="button" data-act="sessAddEx" data-id="${esc(x.id)}">+ ${esc(x.name)}</button>`).join("")}</div></div>` : ""}
+    <div class="btnrow"><button class="btn primary" data-act="saveSess">${T("Spara ändringar", "Save changes")}</button><button class="btn" data-act="closeSess">${T("Avbryt", "Cancel")}</button></div>
+  </section>`;
+}
+
 /* ---------- views ---------- */
 function vTrain() {
   if (state.active && !state.active.paused) return vActive();
@@ -681,7 +805,7 @@ function vTrain() {
   const last = state.sessions[0];
   const d = state.active;
   const paused = d ? `<section class="section"><h2>${T("Utkast", "Draft")}</h2><div class="card prog">
-      <div class="prog-top"><div><div class="prog-name">${esc(d.programName)}</div><div class="muted small">${T("Påbörjat", "Started")} ${dLong(d.startedAt)}</div></div>
+      <div class="prog-top"><div><div class="prog-name">${esc(d.programName)}</div><div class="muted small">${T("Påbörjat", "Started")} ${dLong(d.startedAt)}</div><div class="muted small">${T("Tid", "Time")}: <span class="num" id="timer">${clock(elapsedSec(d))}</span></div></div>
       <button class="btn primary" data-act="resume">${T("Fortsätt", "Resume")}</button></div>
       ${state.confirm === "dropDraft" ? `<div class="btnrow"><button class="btn danger" data-act="dropDraftYes">${T("Ja, släng utkastet", "Yes, discard draft")}</button><button class="btn" data-act="confirmNo">${T("Behåll", "Keep")}</button></div>`
         : `<div class="btnrow"><button class="btn danger sm" data-act="dropDraft">${T("Släng utkastet", "Discard draft")}</button></div>`}
@@ -724,6 +848,7 @@ function vActive() {
   const c = state.confirm === "cancel";
   return `<section class="section">
     <div><div class="prog-name">${esc(a.programName)}</div><div class="muted small">${dLong(a.startedAt)} · ${T("grå siffror visar förra passet", "gray numbers show your last workout")}</div></div>
+    <div><div class="timer" id="timer" role="timer">${clock(elapsedSec(a))}</div><div class="muted small">${T("Avslutas automatiskt efter 3 h", "Ends automatically after 3 h")}</div></div>
     <div class="rows">${rows}</div>
     <button class="btn primary wide" data-act="finish">${T("Spara pass", "Save workout")}</button>
     ${c ? `<div class="card btnrow"><span style="flex:1 1 100%">${T("Avbryta passet? Det du fyllt i sparas inte.", "Cancel the workout? What you've entered won't be saved.")}</span>
@@ -807,8 +932,8 @@ function vEditor() {
 function sessCard(s, withDelete) {
   const c = state.confirm === "del-" + s.id;
   return `<div class="card sess">
-    <div class="sess-head"><div><div class="sess-date">${dLong(s.date)}</div><div class="muted small">${esc(s.programName)}${s.example ? ` <span class="chip">${T("Exempel", "Example")}</span>` : ""}</div></div>
-    ${withDelete && !c ? `<button class="btn sm danger" data-act="delSess" data-id="${s.id}">${T("Ta bort", "Delete")}</button>` : ""}</div>
+    <div class="sess-head"><div><div class="sess-date">${dLong(s.date)}</div><div class="muted small">${esc(s.programName)}${s.durationSec != null ? " · " + durText(s.durationSec) : ""}${s.auto ? T(" · avslutat automatiskt", " · ended automatically") : ""}${s.example ? ` <span class="chip">${T("Exempel", "Example")}</span>` : ""}</div></div>
+    ${withDelete && !c ? `<div class="sess-btns"><button class="btn sm" data-act="editSess" data-id="${s.id}">${T("Redigera", "Edit")}</button><button class="btn sm danger" data-act="delSess" data-id="${s.id}">${T("Ta bort", "Delete")}</button></div>` : ""}</div>
     <ul>${(s.entries || []).map(e => `<li><span>${esc(e.name)}</span><span>${esc(fmtEntry(e))}</span></li>`).join("")}</ul>
     ${c ? `<div class="btnrow"><button class="btn danger" data-act="delSessYes" data-id="${s.id}">${T("Ja, ta bort passet", "Yes, delete workout")}</button><button class="btn" data-act="confirmNo">${T("Behåll", "Keep")}</button></div>` : ""}
   </div>`;
@@ -835,6 +960,7 @@ function yearGrid() {
   </div>`;
 }
 function vHistory() {
+  if (state.editSess) return vSessionEditor();
   if (!state.sessions.length) return yearGrid() + `<div class="card empty"><p><b>${T("Inga pass sparade än.", "No workouts saved yet.")}</b></p><p class="muted">${T("När du sparar ett pass hamnar det här.", "When you save a workout, it shows up here.")}</p></div>`;
   const ex = state.sessions.filter(s => s.example).length, n = state.sessions.length;
   return `${yearGrid()}${ex ? `<div class="banner"><span>${T(`${ex} exempelpass visas så du ser hur det ser ut.`, `${ex} example workouts are shown so you can see how it looks.`)}</span>
@@ -962,6 +1088,12 @@ function renderModal() {
         <button class="btn" data-act="mBack">${T("Gå tillbaka", "Go back")}</button>
         <button class="btn primary" data-act="mDraft">${T("Spara som utkast", "Save as draft")}</button>
         <button class="btn danger" data-act="mDrop">${T("Släng passet", "Discard workout")}</button></div>`
+    : md.kind === "sess"
+    ? `<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mt"><h3 id="mt">${T("Osparade ändringar", "Unsaved changes")}</h3>
+        <p>${T("Du har ändrat i passet utan att spara.", "You've changed the workout without saving.")}</p>
+        <button class="btn" data-act="mBack">${T("Gå tillbaka", "Go back")}</button>
+        <button class="btn primary" data-act="mSaveSess">${T("Spara ändringarna", "Save changes")}</button>
+        <button class="btn danger" data-act="mDropSess">${T("Släng ändringarna", "Discard changes")}</button></div>`
     : `<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mt"><h3 id="mt">${T("Osparade ändringar", "Unsaved changes")}</h3>
         <p>${T("Du har ändrat i programmet utan att spara.", "You've changed the program without saving.")}</p>
         <button class="btn" data-act="mBack">${T("Gå tillbaka", "Go back")}</button>
@@ -972,6 +1104,8 @@ function renderModal() {
 function leave(next) {
   if (state.view === "program" && dirty()) { state.modal = { kind: "edit", next }; render(true); return; }
   if (state.view === "program") state.editing = null;
+  if (state.view === "historik" && sessDirty()) { state.modal = { kind: "sess", next }; render(true); return; }
+  if (state.view === "historik") state.editSess = null;
   go(next);
 }
 function saveProgram() {
@@ -1019,21 +1153,26 @@ document.addEventListener("click", ev => {
         entries: p.exercises.map(x => x.locked ? { exId: x.id, name: x.name, type: x.type, icon: x.icon, locked: true, value: x.value ?? null, reps: x.reps || 1, sets: x.sets || 1 }
           : { exId: x.id, name: x.name, type: x.type, icon: x.icon, locked: false, value: "", reps: "", sets: "",
               plan: { value: x.value ?? null, reps: x.reps > 1 ? x.reps : null, sets: x.sets > 1 ? x.sets : null } }) };
-      state.tipsOpen = new Set(); saveDraft(); break;
+      state.tipsOpen = new Set(); saveDraft(); window.scrollTo(0, 0); break;
     }
     case "finish": {
-      const a = state.active; const entries = [];
-      for (const e of a.entries) {
-        if (e.locked) { entries.push({ exId: e.exId, name: e.name, type: e.type, icon: e.icon, locked: true, value: e.value, reps: e.reps, sets: e.sets }); continue; }
-        const value = num(e.value), reps = num(e.reps), sets = num(e.sets);
-        const filled = e.type === "bw" ? reps != null : value != null;
-        if (!filled) continue;
-        entries.push({ exId: e.exId, name: e.name, type: e.type, icon: e.icon, locked: false, value: e.type === "bw" ? null : e.type === "kg" ? fromU(value) : value, reps: e.type === "time" ? 1 : (reps || 1), sets: sets || 1 });
-      }
+      if (checkExpired()) return;
+      const a = state.active, entries = entriesFrom(a);
       if (!entries.length) { toast(T("Fyll i minst en övning innan du sparar.", "Fill in at least one exercise before saving.")); return; }
-      Store.addSession({ id: uid(), date: new Date().toISOString(), programId: a.programId, programName: a.programName, entries });
+      saveWorkout(a, entries, false);
       state.active = null; saveDraft(); toast(T("Passet sparat", "Workout saved")); break;
     }
+    case "editSess": openSession(id); render(true); window.scrollTo(0, 0); return;
+    case "saveSess": if (!saveSession()) return; window.scrollTo(0, 0); break;
+    case "closeSess": state.editSess = null; window.scrollTo(0, 0); break;
+    case "sessDelEx": state.editSess.rows.splice(i, 1); break;
+    case "sessAddEx": {
+      const x = missingExercises().find(y => y.id === id); if (!x) break;
+      const row = editRow({ exId: x.id, name: x.name, type: x.type, icon: x.icon, locked: !!x.locked, value: x.locked ? x.value ?? null : null, reps: x.locked || x.type === "time" ? x.reps || 1 : null, sets: x.locked ? x.sets || 1 : null });
+      state.editSess.rows.push(row); break;
+    }
+    case "mSaveSess": { const next = state.modal.next; state.modal = null; if (!saveSession()) break; go(next); return; }
+    case "mDropSess": { const next = state.modal.next; state.modal = null; state.editSess = null; go(next); return; }
     case "cancel": state.confirm = "cancel"; break;
     case "cancelYes": state.active = null; saveDraft(); state.confirm = null; break;
     case "delSess": state.confirm = "del-" + id; break;
@@ -1073,7 +1212,8 @@ document.addEventListener("click", ev => {
     case "coachStart": state.coach = newCoach("onboard"); state.screen = "coach"; break;
     case "openCoach": {
       if (state.view === "program" && dirty()) { toast(T("Spara eller avbryt programmet först.", "Save or cancel the program first.")); return; }
-      state.menu = false; state.editing = null; state.coach = newCoach("app"); state.screen = "coach"; window.scrollTo(0, 0); break;
+      if (state.view === "historik" && sessDirty()) { toast(T("Spara eller avbryt passet först.", "Save or cancel the workout first.")); return; }
+      state.menu = false; state.editing = null; state.editSess = null; state.coach = newCoach("app"); state.screen = "coach"; window.scrollTo(0, 0); break;
     }
     case "cset": { const k = b.dataset.k, v = b.dataset.v; state.coach.answers[k] = /^\d+$/.test(v) ? +v : v; break; }
     case "cday": { const d = +b.dataset.v, a = state.coach.answers; a.days = a.days.includes(d) ? a.days.filter(x => x !== d) : DAY_ORDER.filter(x => x === d || a.days.includes(x)); break; }
@@ -1087,7 +1227,7 @@ document.addEventListener("click", ev => {
       state.confirm = null;
       if (state.view === "trana" && state.active && !state.active.paused) { state.modal = { kind: "pass" }; break; }
       if (state.view === "program" && state.editing) { if (dirty()) { state.modal = { kind: "edit", next: "program" }; break; } state.editing = null; }
-      if (state.view === "historik") state.year = null;
+      if (state.view === "historik") { if (sessDirty()) { state.modal = { kind: "sess", next: "historik" }; break; } state.editSess = null; state.year = null; }
       window.scrollTo(0, 0); break;
     }
     case "mBack": state.modal = null; break;
@@ -1107,6 +1247,7 @@ document.addEventListener("input", ev => {
   const t = ev.target;
   if (t.dataset.c && state.coach) { if (t.dataset.c === "feedback") state.coach.feedback = t.value; else state.coach.answers[t.dataset.c] = t.value; return; }
   if (t.dataset.a != null) { state.active.entries[+t.dataset.a][t.dataset.f] = t.value; saveDraft(); }
+  else if (t.dataset.s != null) state.editSess.rows[+t.dataset.s].v[t.dataset.f] = t.value;
   else if (t.dataset.e != null && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) state.editing.exercises[+t.dataset.e][t.dataset.f] = t.value;
   else if (t.dataset.p) state.editing[t.dataset.p] = t.value;
 });
