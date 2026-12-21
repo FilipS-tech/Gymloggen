@@ -686,10 +686,56 @@ let toastT;
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 2600); }
 
 /* ---------- lookups ---------- */
+// exercises with the same name (ignoring case and extra spaces) are the same exercise in every program
+const exKey = n => String(n || "").trim().toLowerCase().replace(/\s+/g, " ");
+const compact = n => exKey(n).normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+function lev(a, b) {
+  if (Math.abs(a.length - b.length) > 2) return 9;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// every exercise name the user already has, in programs and saved workouts (skipping one row of the program being edited)
+function knownExercises(skipIdx) {
+  const map = new Map();
+  const add = x => { const k = exKey(x.name); if (k && !map.has(k)) map.set(k, { key: k, name: x.name.trim(), type: x.type, icon: x.icon }); };
+  const E = state.editing;
+  if (E) E.exercises.forEach((x, i) => { if (i !== skipIdx) add(x); });
+  state.programs.forEach(p => { if (!E || p.id !== E.id) p.exercises.forEach(add); });
+  state.sessions.forEach(s => (s.entries || []).forEach(add));
+  return map;
+}
+// a different but very similar name, e.g. "Bänk press" vs "Bänkpress" or "Biceps curl" vs "Bicepscurls"
+function similarEx(i) {
+  const x = state.editing.exercises[i], k = exKey(x.name), c = compact(x.name);
+  if (!k || c.length < 3) return null;
+  const known = knownExercises(i);
+  if (known.has(k)) return null;
+  const digits = t => (t.match(/\d+/g) || []).join(",");
+  let best = null, bestD = 9;
+  for (const y of known.values()) {
+    if ((x.notSame || []).includes(y.key)) continue;
+    const yc = compact(y.name);
+    if (digits(yc) !== digits(c)) continue;
+    const d = yc === c ? 0 : lev(c, yc), max = Math.min(c.length, yc.length) <= 4 ? 0 : Math.min(c.length, yc.length) <= 7 ? 1 : 2;
+    if (d <= max && d < bestD) { best = y; bestD = d; }
+  }
+  return best;
+}
+function askSame(i, then) {
+  const y = similarEx(i);
+  if (!y) return false;
+  state.modal = { kind: "same", i, cand: y, then }; state.modalAt = Date.now();
+  return true;
+}
 function lastFor(exId, name) {
-  const n = (name || "").trim().toLowerCase();
+  const n = exKey(name);
   for (const s of state.sessions) {
-    const e = (s.entries || []).find(x => x.exId === exId || (n && x.name.trim().toLowerCase() === n));
+    const e = (s.entries || []).find(x => x.exId === exId || (n && exKey(x.name) === n));
     if (e) return { e, date: s.date };
   }
   return null;
@@ -867,7 +913,7 @@ function vPrograms() {
   return `<section class="section"><h2>${T("Mina program", "My programs")}</h2>
     ${state.programs.length ? state.programs.map(p => `<div class="card prog">
       <div class="prog-top"><div><div class="prog-name">${esc(p.name)}</div><div class="muted small">${p.exercises.length} ${T("övningar", p.exercises.length === 1 ? "exercise" : "exercises")}${daysText(p) ? " · " + daysText(p) : ""}</div></div>
-      <button class="btn sm" data-act="edit" data-id="${p.id}">${T("Redigera", "Edit")}</button></div>
+      <div class="sess-btns"><button class="btn sm" data-act="copyProgram" data-id="${p.id}">${T("Kopiera", "Copy")}</button><button class="btn sm" data-act="edit" data-id="${p.id}">${T("Redigera", "Edit")}</button></div></div>
       <div class="prog-ex">${p.exercises.map(x => `<span>${esc(x.name)}${x.locked ? T(" · låst", " · locked") : ""}</span>`).join("")}</div></div>`).join("")
     : `<div class="card empty"><p class="muted">${T("Du har inga program än.", "You don't have any programs yet.")}</p></div>`}
     <button class="btn primary wide" data-act="newProgram">${T("Bygg nytt program", "Build a new program")}</button></section>
@@ -980,24 +1026,31 @@ function passIndex() {
   for (const p of state.programs) if (map.has(p.id)) map.get(p.id).name = p.name;
   return [...map.values()];
 }
+const ALL = "__all";
 function exerciseIndex(passKey) {
   const map = new Map();
-  const ss = state.sessions.filter(s => (s.programId || s.programName) === passKey);
+  const ss = passKey === ALL ? state.sessions : state.sessions.filter(s => (s.programId || s.programName) === passKey);
+  const names = new Map(state.programs.map(p => [p.id, p.name]));
   for (const s of ss.slice().reverse()) for (const e of (s.entries || [])) {
     if (e.locked) continue;
-    const key = e.name.trim().toLowerCase();
+    const key = exKey(e.name);
+    if (!key) continue;
     if (!map.has(key)) map.set(key, { key, name: e.name, type: e.type, icon: e.icon, points: [] });
     const m = map.get(key); m.name = e.name; m.type = e.type;
-    m.points.push({ date: s.date, y: metric(e), e });
+    m.points.push({ date: s.date, y: metric(e), e, pass: names.get(s.programId) || s.programName });
   }
-  return [...map.values()];
+  // if an exercise changed how it's measured, chart only the latest kind so kg and reps don't mix
+  const progName = new Map(); state.programs.forEach(p => p.exercises.forEach(x => { const k = exKey(x.name); if (k && !progName.has(k)) progName.set(k, x.name.trim()); }));
+  const list = [...map.values()].map(m => Object.assign(m, { name: progName.get(m.key) || m.name, points: m.points.filter(p => p.e.type === m.type) }));
+  return list.sort((a, b) => a.name.localeCompare(b.name, LOC()));
 }
 
 function vProgress() {
   const passes = passIndex();
   if (!passes.length) return `<div class="card empty"><p><b>${T("Ingen progression än.", "No progress yet.")}</b></p><p class="muted">${T("Spara ett par pass så ritas en graf per övning här.", "Save a couple of workouts and a chart per exercise will show up here.")}</p></div>`;
-  if (!state.progPass || !passes.some(p => p.key === state.progPass)) state.progPass = passes[0].key;
+  if (!state.progPass || (state.progPass !== ALL && !passes.some(p => p.key === state.progPass))) state.progPass = ALL;
   const passSel = `<div class="field"><label for="prog-pass">${T("Pass", "Workout")}</label><select id="prog-pass" data-act-change="progPass">
+      <option value="${ALL}"${state.progPass === ALL ? " selected" : ""}>${T("Alla pass", "All workouts")}</option>
       ${passes.map(p => `<option value="${esc(p.key)}"${p.key === state.progPass ? " selected" : ""}>${esc(p.name)}</option>`).join("")}</select></div>`;
   const list = exerciseIndex(state.progPass);
   if (!list.length) return `<section class="section">${passSel}<div class="card empty"><p class="muted">${T("Det här passet har bara låsta övningar, så det finns ingen progression att visa.", "This workout only has locked exercises, so there's no progress to show.")}</p></div></section>`;
@@ -1018,7 +1071,7 @@ function vProgress() {
     </div>
     <div class="card">${chart(cur.points, u)}</div>
     <h2>${T("Alla pass", "All workouts")} · ${esc(cur.name)}</h2>
-    <div class="card sess"><ul>${cur.points.slice().reverse().map(p => `<li><span>${dShort(p.date)}</span><span>${esc(fmtEntry(p.e))}</span></li>`).join("")}</ul></div>
+    <div class="card sess"><ul>${cur.points.slice().reverse().map(p => `<li><span>${dShort(p.date)}${state.progPass === ALL && p.pass ? ` <span class="muted small">· ${esc(p.pass)}</span>` : ""}</span><span>${esc(fmtEntry(p.e))}</span></li>`).join("")}</ul></div>
   </section>`;
 }
 
@@ -1096,6 +1149,17 @@ function renderModal() {
         <button class="btn" data-act="mBack">${T("Gå tillbaka", "Go back")}</button>
         <button class="btn primary" data-act="mDraft">${T("Spara som utkast", "Save as draft")}</button>
         <button class="btn danger" data-act="mDrop">${T("Släng passet", "Discard workout")}</button></div>`
+    : md.kind === "newProg"
+    ? `<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mt"><h3 id="mt">${T("Nytt program", "New program")}</h3>
+        <p>${T("Börja från noll, eller kopiera ett program du redan har och ändra det lilla du vill. Originalet ligger kvar.", "Start from scratch, or copy a program you already have and change what you want. The original stays as it is.")}</p>
+        <button class="btn primary" data-act="newBlank">${T("Börja från noll", "Start from scratch")}</button>
+        ${state.programs.map(p => `<button class="btn" data-act="copyProgram" data-id="${p.id}">${T("Kopiera", "Copy")} ${esc(p.name)}</button>`).join("")}
+        <button class="btn" data-act="mBack">${T("Avbryt", "Cancel")}</button></div>`
+    : md.kind === "same"
+    ? `<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mt"><h3 id="mt">${T("Samma övning?", "Same exercise?")}</h3>
+        <p>${T(`Du skrev <b>${esc(state.editing.exercises[md.i].name.trim())}</b>. Du har redan <b>${esc(md.cand.name)}</b>. Är det samma övning? Då räknas de ihop i Progression och du ser förra passets siffror.`, `You wrote <b>${esc(state.editing.exercises[md.i].name.trim())}</b>. You already have <b>${esc(md.cand.name)}</b>. Is it the same exercise? Then they count together in Progress and you see last time's numbers.`)}</p>
+        <button class="btn primary" data-act="sameYes">${T(`Ja, samma som ${esc(md.cand.name)}`, `Yes, same as ${esc(md.cand.name)}`)}</button>
+        <button class="btn" data-act="sameNo">${T("Nej, det är en ny övning", "No, it's a new exercise")}</button></div>`
     : md.kind === "sess"
     ? `<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mt"><h3 id="mt">${T("Osparade ändringar", "Unsaved changes")}</h3>
         <p>${T("Du har ändrat i passet utan att spara.", "You've changed the workout without saving.")}</p>
@@ -1121,6 +1185,7 @@ function saveProgram() {
   E.name = E.name.trim(); E.exercises = E.exercises.filter(x => x.name.trim());
   if (!E.name) { toast(T("Ge programmet ett namn först.", "Give the program a name first.")); return false; }
   if (!E.exercises.length) { toast(T("Lägg till minst en övning med namn.", "Add at least one exercise with a name.")); return false; }
+  for (let i = 0; i < E.exercises.length; i++) if (askSame(i, "save")) return false;
   E.exercises.forEach(x => { if (x.vin != null) { x.value = exValue(x); delete x.vin; } if (x.tipsText != null) { x.tips = x.tipsText.split("\n").map(t => t.trim()).filter(Boolean).slice(0, 4); delete x.tipsText; } x.name = x.name.trim(); x.locked = !!x.locked; x.value = x.type === "bw" ? null : num(x.value); x.reps = x.type === "time" ? 1 : (num(x.reps) || 1); x.sets = num(x.sets) || 1; });
   const list = state.programs.slice(); const at = list.findIndex(p => p.id === E.id);
   at >= 0 ? list[at] = E : list.push(E);
@@ -1137,14 +1202,39 @@ document.addEventListener("click", ev => {
   const tab = ev.target.closest("[data-tab]"); if (tab) { state.menu = false; if (tab.dataset.tab === state.view) return render(true); }
   if (tab && state.screen === "coach") { state.coach = null; state.screen = "app"; return go(tab.dataset.tab); }
   if (tab) return tab.dataset.tab === state.view ? null : leave(tab.dataset.tab);
+  if (state.modal && $("#modal").contains(ev.target) && Date.now() - (state.modalAt || 0) < 450) return;
   if (ev.target === $("#modal")) { state.modal = null; return render(true); }
   const b = ev.target.closest("[data-act]"); if (!b || b.disabled) return;
   const act = b.dataset.act, id = b.dataset.id, i = +b.dataset.i;
   const E = state.editing;
   switch (act) {
-    case "newProgram": state.editing = { id: uid(), name: "", exercises: [newEx()] }; state.open = new Set([state.editing.exercises[0].id]); state.editOrig = JSON.stringify(state.editing); state.view = "program"; break;
+    case "newProgram": if (state.programs.length) { state.modal = { kind: "newProg" }; state.modalAt = Date.now(); break; } // falls through
+    case "newBlank": state.modal = null; state.editing = { id: uid(), name: "", exercises: [newEx()] }; state.open = new Set([state.editing.exercises[0].id]); state.editOrig = JSON.stringify(state.editing); state.view = "program"; break;
     case "edit": state.editing = clone(state.programs.find(p => p.id === id)); state.editOrig = JSON.stringify(state.editing); state.open = new Set(); break;
     case "closeEdit": state.editing = null; break;
+    case "copyProgram": {
+      const src = state.programs.find(p => p.id === id); if (!src) break;
+      const c = clone(src);
+      c.id = uid(); c.name = src.name + T(" (kopia)", " (copy)"); c.days = [];
+      c.exercises.forEach(x => { x.id = uid(); });
+      state.modal = null; state.editing = c; state.editOrig = "{}"; state.open = new Set(); state.view = "program"; state.confirm = null;
+      toast(T("Kopia skapad. Ändra det du vill och spara.", "Copy created. Change what you want and save."));
+      render(true); window.scrollTo(0, 0); { const el = $("#p-name"); el && el.focus(); } return;
+    }
+    case "sameYes": {
+      const md = state.modal, x = E.exercises[md.i];
+      x.name = md.cand.name; if (md.cand.type) x.type = md.cand.type; if (md.cand.icon) x.icon = md.cand.icon;
+      state.modal = null;
+      if (md.then === "save") saveProgram();
+      break;
+    }
+    case "sameNo": {
+      const md = state.modal, x = E.exercises[md.i];
+      x.notSame = (x.notSame || []).concat([md.cand.key]);
+      state.modal = null;
+      if (!askSame(md.i, md.then) && md.then === "save") saveProgram();
+      break;
+    }
     case "addEx": { const nx = newEx(); E.exercises.forEach(x => { if (x.name.trim()) state.open.delete(x.id); }); E.exercises.push(nx); state.open.add(nx.id); render(true); const el = document.getElementById(`e-${E.exercises.length - 1}-name`); el && el.focus(); return; }
     case "openEx": state.open.add(E.exercises[i].id); break;
     case "closeEx": if (!E.exercises[i].name.trim()) { toast(T("Ge övningen ett namn först.", "Give the exercise a name first.")); return; } state.open.delete(E.exercises[i].id); break;
@@ -1277,6 +1367,7 @@ document.addEventListener("change", ev => {
   if (t.dataset.actChange === "progEx") { state.progKey = t.value; render(true); return; }
   if (t.dataset.actChange === "progPass") { state.progPass = t.value; state.progKey = null; render(true); return; }
   if (t.dataset.e != null && t.tagName === "SELECT") { state.editing.exercises[+t.dataset.e][t.dataset.f] = t.value; render(true); }
+  if (t.dataset.e != null && t.dataset.f === "name" && state.editing && askSame(+t.dataset.e)) renderModal();
 });
 
 async function exportData() {
